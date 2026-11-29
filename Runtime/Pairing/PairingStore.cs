@@ -71,10 +71,52 @@ namespace FunBrainLab.VRLink
             PlayerPrefs.Save();
         }
 
-        /// <summary>저장된 코드 지우기 — 다음 실행 때 다시 묻거나(Ask) 다시 만든다(Auto)</summary>
+        /// <summary>저장된 코드 지우기 — 다음 실행 때 다시 묻거나(Ask) 다시 만든다(Auto). 연결 키도 함께 지운다</summary>
         public static void Clear()
         {
             PlayerPrefs.DeleteKey(PrefKey);
+            PlayerPrefs.DeleteKey(KeyPref);
+            PlayerPrefs.DeleteKey(KeyCodePref);
+            PlayerPrefs.Save();
+        }
+
+        // ---------------- 연결 키 (0.5.0) ----------------
+        // 코드는 "처음 연결할 때 한 번" 쓰는 번호이고, 실제 통로(vrlink/links/{키})는 서버가 발급한 키를 가진 쪽만 쓸 수 있다.
+        // 키는 코드로 서버에서 한 번만 받아 와 여기에 저장한다 (앱 데이터 — 앱을 지우면 사라지므로 웹앱에서 "다시 연결" 필요).
+        const string KeyPref = "vrlink.linkKey";
+        const string KeyCodePref = "vrlink.linkKeyCode";
+
+        /// <summary>서버가 준 키 형식인지 (URL 에 안전한 영숫자·-·_ 20~128자)</summary>
+        public static bool IsValidKey(string key)
+        {
+            if (string.IsNullOrEmpty(key) || key.Length < 20 || key.Length > 128) return false;
+            foreach (var c in key)
+            {
+                bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        /// <summary>이 코드로 받아 둔 연결 키. 없거나 다른 코드의 것이면 null</summary>
+        public static string LoadKey(string code)
+        {
+            if (PlayerPrefs.GetString(KeyCodePref, "") != code) return null;
+            var key = PlayerPrefs.GetString(KeyPref, "");
+            return IsValidKey(key) ? key : null;
+        }
+
+        public static void SaveKey(string code, string key)
+        {
+            PlayerPrefs.SetString(KeyCodePref, code);
+            PlayerPrefs.SetString(KeyPref, key);
+            PlayerPrefs.Save();
+        }
+
+        public static void ClearKey()
+        {
+            PlayerPrefs.DeleteKey(KeyPref);
+            PlayerPrefs.DeleteKey(KeyCodePref);
             PlayerPrefs.Save();
         }
 
