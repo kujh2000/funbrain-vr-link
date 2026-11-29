@@ -11,7 +11,8 @@ namespace FunBrainLab.VRLink
     /// 네트워크 통로: Firebase Realtime Database REST + 실시간 스트리밍(SSE).
     /// Firebase Unity SDK 없이 UnityWebRequest만 사용하므로 Vive·Quest 모두 동일하게 동작합니다.
     ///
-    /// 경로 (vrlink/devices/{페어링코드}/...)
+    /// 경로: 연결 키를 받은 뒤에는 vrlink/links/{연결 키}/..., 그 전(또는 예전 서버 규칙)에는 vrlink/devices/{페어링코드}/...
+    /// 어느 쪽을 쓸지는 VRLink 가 UsePath 로 정한다. 아래 하위 경로는 같다.
     ///   hello, schema, values, status     앱 → 웹 (PUT, 최신 상태)
     ///   logs                              앱 → 웹 (POST, 기록)
     ///   control/params                    웹 → 앱 ({id: 값}, 실시간 수신)
@@ -28,9 +29,15 @@ namespace FunBrainLab.VRLink
 
         readonly MonoBehaviour host;
         readonly string baseUrl;
-        readonly string devicePath;
+        string devicePath;
         string authToken;
         bool open;
+        /// <summary>UsePath·Close 로 통로가 바뀌면 올라간다 — 이전 통로의 수신 루프를 끝내는 데 쓴다</summary>
+        int generation;
+        int unauthorizedStreak;
+        bool raiseUnauthorized;
+        /// <summary>서버가 이 통로를 거부했다(401/403 이 연달아 옴) — 연결 키가 폐기됐을 때. 메인 스레드(Tick)에서 호출</summary>
+        public event Action Unauthorized;
         readonly List<UnityWebRequest> streams = new List<UnityWebRequest>();
 
         public bool Connected { get; private set; }
@@ -56,9 +63,34 @@ namespace FunBrainLab.VRLink
         public void Open()
         {
             open = true;
-            host.StartCoroutine(Listen($"{devicePath}/control/params", OnParamsEvent));
-            host.StartCoroutine(Listen($"{devicePath}/control/actions", OnActionsEvent));
-            host.StartCoroutine(Listen($"{devicePath}/signal/toDevice", OnSignalEvent));
+            int gen = generation;
+            host.StartCoroutine(Listen($"{devicePath}/control/params", OnParamsEvent, gen));
+            host.StartCoroutine(Listen($"{devicePath}/control/actions", OnActionsEvent, gen));
+            host.StartCoroutine(Listen($"{devicePath}/signal/toDevice", OnSignalEvent, gen));
+        }
+
+        /// <summary>통로 경로를 바꾼다 (연결 키를 받았거나 키가 폐기됐을 때). 열려 있었으면 새 경로로 다시 연다</summary>
+        public void UsePath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || path == devicePath) return;
+            bool wasOpen = open;
+            Close();
+            devicePath = path;
+            paramCache.Clear();
+            actionsPrimed = false;
+            signalPrimed = false;
+            unauthorizedStreak = 0;
+            raiseUnauthorized = false;
+            Connected = false;
+            if (wasOpen) Open();
+        }
+
+        /// <summary>로그에 연결 키가 남지 않게 통로 앞부분을 가린다</summary>
+        string Short(string path) => path.StartsWith(devicePath) ? "…" + path.Substring(devicePath.Length) : path;
+
+        void NoteUnauthorized()
+        {
+            if (++unauthorizedStreak >= 2) raiseUnauthorized = true;
         }
 
         public void PutState(string key, string json)
@@ -78,11 +110,18 @@ namespace FunBrainLab.VRLink
             Send("DELETE", $"{devicePath}/signal/toWeb", null);
         }
 
-        public void Tick() { }
+        public void Tick()
+        {
+            if (!raiseUnauthorized) return;
+            raiseUnauthorized = false;
+            unauthorizedStreak = 0;
+            Unauthorized?.Invoke();
+        }
 
         public void Close()
         {
             open = false;
+            generation++;
             foreach (var r in streams) { try { r.Abort(); } catch { } }
             streams.Clear();
         }
@@ -104,34 +143,39 @@ namespace FunBrainLab.VRLink
             }
             req.downloadHandler = new DownloadHandlerBuffer();
             req.timeout = 15;
+            int gen = generation;
             yield return req.SendWebRequest();
-            if (req.result != UnityWebRequest.Result.Success)
-                Debug.LogWarning($"[VRLink] RTDB {method} {path} 실패: {req.responseCode} {req.error}");
+            if (gen != generation) yield break; // 보내는 사이 통로가 바뀜
+            if (req.result == UnityWebRequest.Result.Success) { unauthorizedStreak = 0; yield break; }
+            if (req.responseCode == 401 || req.responseCode == 403) NoteUnauthorized();
+            Debug.LogWarning($"[VRLink] RTDB {method} {Short(path)} 실패: {req.responseCode} {req.error}");
         }
 
         // ---------------- 실시간 수신 (SSE) ----------------
-        IEnumerator Listen(string path, Action<string, string, object> onEvent)
+        IEnumerator Listen(string path, Action<string, string, object> onEvent, int gen)
         {
             float backoff = 1f;
-            while (open)
+            while (open && gen == generation)
             {
-                var handler = new SseHandler(onEvent);
+                var handler = new SseHandler(onEvent, () => { if (gen == generation) NoteUnauthorized(); });
                 var req = new UnityWebRequest(Url(path), "GET") { downloadHandler = handler };
                 req.SetRequestHeader("Accept", "text/event-stream");
                 streams.Add(req);
                 var started = Time.realtimeSinceStartup;
                 yield return req.SendWebRequest();
                 streams.Remove(req);
+                if (gen != generation) { req.Dispose(); yield break; } // 통로가 바뀌었다 — 새 통로의 루프가 따로 돈다
 
-                if (handler.GotData) { Connected = true; }
+                if (req.responseCode == 401 || req.responseCode == 403) NoteUnauthorized();
+                else if (handler.GotData) { Connected = true; }
                 if (open)
                 {
                     Connected = false;
                     if (Time.realtimeSinceStartup - started > 30f) backoff = 1f;
-                    Debug.Log($"[VRLink] RTDB 스트림 재연결 ({path}): {req.error} — {backoff:F0}초 후");
+                    Debug.Log($"[VRLink] RTDB 스트림 재연결 ({Short(path)}): {req.responseCode} {req.error} — {backoff:F0}초 후");
                 }
                 req.Dispose();
-                if (!open) yield break;
+                if (!open || gen != generation) yield break;
                 yield return new WaitForSecondsRealtime(backoff);
                 backoff = Mathf.Min(backoff * 2f, 30f);
             }
@@ -205,13 +249,14 @@ namespace FunBrainLab.VRLink
         sealed class SseHandler : DownloadHandlerScript
         {
             readonly Action<string, string, object> onEvent;
+            readonly Action onRevoked;
             readonly Decoder decoder = Encoding.UTF8.GetDecoder();
             readonly StringBuilder line = new StringBuilder();
             char[] chars = new char[8192];
             string curEvent, curData;
             public bool GotData { get; private set; }
 
-            public SseHandler(Action<string, string, object> onEvent) : base(new byte[8192]) { this.onEvent = onEvent; }
+            public SseHandler(Action<string, string, object> onEvent, Action onRevoked) : base(new byte[8192]) { this.onEvent = onEvent; this.onRevoked = onRevoked; }
 
             protected override bool ReceiveData(byte[] data, int dataLength)
             {
@@ -250,7 +295,8 @@ namespace FunBrainLab.VRLink
                 if (evt == "keep-alive") return;
                 if (evt == "cancel" || evt == "auth_revoked")
                 {
-                    Debug.LogWarning($"[VRLink] RTDB 스트림 {evt}: 보안 규칙이나 인증 토큰을 확인하세요.");
+                    Debug.LogWarning($"[VRLink] RTDB 스트림 {evt}: 서버가 이 통로를 닫았습니다 (연결 키 폐기 또는 보안 규칙).");
+                    onRevoked?.Invoke();
                     return;
                 }
                 if (evt != "put" && evt != "patch") return;

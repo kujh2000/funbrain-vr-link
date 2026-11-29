@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Text;
 using UnityEngine;
+using UnityEngine.Networking;
 using UnityEngine.SceneManagement;
 
 namespace FunBrainLab.VRLink
@@ -16,7 +18,7 @@ namespace FunBrainLab.VRLink
     [DefaultExecutionOrder(-1000)]
     public sealed class VRLink : MonoBehaviour
     {
-        public const string PackageVersion = "0.4.2";
+        public const string PackageVersion = "0.5.0";
 
         [Header("연결 코드")]
         [Tooltip("AskOnFirstRun: 처음 실행 때 헤드셋에서 입력(웹앱 발급 코드, 병원용) · AutoFromDevice: 기기 ID로 자동(연구실 시험) · Fixed: 아래 고정값")]
@@ -46,6 +48,11 @@ namespace FunBrainLab.VRLink
         [HideInInspector]
 #endif
         public string authToken = "";
+        [Tooltip("연결 키를 받아 오는 주소 (연구실 웹앱). 코드로 한 번만 키를 받아 저장하고, 이후에는 그 키의 통로만 씁니다. 비우면 예전 방식(코드가 곧 주소)으로만 동작")]
+#if VRLINK_PARTNER
+        [HideInInspector]
+#endif
+        public string pairUrl = "https://apps.brainz.fit/api/vr-device";
 #if VRLINK_PARTNER
         [HideInInspector]
 #endif
@@ -104,6 +111,8 @@ namespace FunBrainLab.VRLink
         public string PairingCode { get; private set; }
         /// <summary>코드가 정해지고 통로가 열렸는지. 키패드 입력 전에는 false</summary>
         public bool IsLinked { get; private set; }
+        /// <summary>서버가 발급한 연결 키의 통로를 쓰고 있는지 (false 면 키를 기다리며 예전 통로를 쓰는 중)</summary>
+        public bool LinkSecured { get; private set; }
         public DeviceInfo Device { get; private set; }
         public TunableRegistry Registry { get; } = new TunableRegistry();
         public RtdbChannel Network { get; private set; }
@@ -161,6 +170,9 @@ namespace FunBrainLab.VRLink
             {
                 Network = new RtdbChannel(this, databaseUrl.Trim(), authToken, code);
                 Network.SignalReceived += m => SignalReceived?.Invoke(m);
+                Network.Unauthorized += OnNetworkUnauthorized;
+                var key = PairingStore.LoadKey(code);
+                if (key != null) { Network.UsePath(LinkPath(key)); LinkSecured = true; }
                 channels.Add(Network);
             }
             foreach (var c in channels)
@@ -174,6 +186,94 @@ namespace FunBrainLab.VRLink
             PublishHello();
             Rescan();
             StartCoroutine(StatusLoop());
+            if (Network != null && !LinkSecured) StartPairing();
+        }
+
+        // ---------------- 연결 키 ----------------
+        static string LinkPath(string key) => "vrlink/links/" + key;
+        static string LegacyPath(string code) => "vrlink/devices/" + code;
+        Coroutine pairing;
+
+        void StartPairing()
+        {
+            if (pairing != null || string.IsNullOrWhiteSpace(pairUrl)) return;
+            pairing = StartCoroutine(PairLoop());
+        }
+
+        /// <summary>
+        /// 코드로 연결 키를 받아 올 때까지 반복해서 묻는다. 웹앱에 코드가 등록(또는 "다시 연결")되면 한 번만 받을 수 있다.
+        /// 그동안은 예전 통로(vrlink/devices/{코드})를 쓴다 — 서버가 그 통로를 허용하는 동안만 동작한다.
+        /// </summary>
+        IEnumerator PairLoop()
+        {
+            var body = Encoding.UTF8.GetBytes(Json.Serialize(new Dictionary<string, object>
+            {
+                ["action"] = "pair", ["code"] = PairingCode, ["app"] = Application.identifier, ["vrlink"] = PackageVersion
+            }));
+            while (IsLinked && Network != null && !LinkSecured)
+            {
+                float wait = 15f;
+                using (var req = new UnityWebRequest(pairUrl.Trim(), "POST"))
+                {
+                    req.uploadHandler = new UploadHandlerRaw(body);
+                    req.downloadHandler = new DownloadHandlerBuffer();
+                    req.SetRequestHeader("Content-Type", "application/json");
+                    req.timeout = 15;
+                    yield return req.SendWebRequest();
+                    if (req.responseCode == 200)
+                    {
+                        var key = ParseKey(req.downloadHandler.text);
+                        if (key != null)
+                        {
+                            PairingStore.SaveKey(PairingCode, key);
+                            pairing = null;
+                            UseSecureLink(key);
+                            yield break;
+                        }
+                        Debug.LogWarning("[VRLink] 연결 키 응답을 해석하지 못했습니다");
+                        wait = 60f;
+                    }
+                    else if (req.responseCode == 404) { /* 아직 웹앱에 등록 전이거나, 이미 받아 간 코드 → 웹앱 기기 탭의 "다시 연결" */ }
+                    else if (req.responseCode == 429) wait = 120f; // 요청이 너무 잦음
+                    else wait = 30f; // 네트워크 오류 등
+                }
+                yield return new WaitForSecondsRealtime(wait);
+            }
+            pairing = null;
+        }
+
+        static string ParseKey(string text)
+        {
+            try
+            {
+                var d = Json.ParseObject(text);
+                var key = d != null && d.TryGetValue("key", out var k) ? k as string : null;
+                return PairingStore.IsValidKey(key) ? key : null;
+            }
+            catch (Exception) { return null; }
+        }
+
+        void UseSecureLink(string key)
+        {
+            LinkSecured = true;
+            Network.UsePath(LinkPath(key));
+            Debug.Log("[VRLink] 연결 키를 받았습니다 → 보안 통로로 전환");
+            PublishHello();
+            Rescan();
+            Log("link_secured");
+        }
+
+        /// <summary>서버가 지금 통로를 거부했다. 보안 통로였다면 키가 폐기된 것(웹앱에서 "다시 연결" 또는 기기 제거) → 키를 버리고 새 키를 기다린다</summary>
+        void OnNetworkUnauthorized()
+        {
+            if (!LinkSecured) return;
+            Debug.LogWarning("[VRLink] 연결 키가 더 이상 유효하지 않습니다 → 새 키를 기다립니다");
+            PairingStore.ClearKey();
+            LinkSecured = false;
+            Network.UsePath(LegacyPath(PairingCode));
+            PublishHello();
+            Rescan();
+            StartPairing();
         }
 
         /// <summary>저장된 코드를 지우고 다시 묻는다 (다른 프로젝트로 옮길 때). 앱을 다시 시작해야 적용됨</summary>
@@ -312,6 +412,7 @@ namespace FunBrainLab.VRLink
                 ["unity"] = Application.unityVersion,
                 ["vrlink"] = PackageVersion,
                 ["webrtc"] = WebRtcAvailable,
+                ["link"] = LinkSecured ? "secure" : "legacy",
                 ["device"] = Device.ToDict(),
                 ["startedAt"] = DateTime.UtcNow.ToString("o")
             };

@@ -17,7 +17,7 @@
 
 ## 2. 경로
 
-| 데이터 | RTDB 경로 (`vrlink/devices/{code}/`) | ADB 파일 (`/sdcard/Android/data/{pkg}/files/vrlink/`) | 방향 | 방식 |
+| 데이터 | RTDB 경로 (`vrlink/links/{key}/` — 키를 받기 전·0.4 이하는 `vrlink/devices/{code}/`) | ADB 파일 (`/sdcard/Android/data/{pkg}/files/vrlink/`) | 방향 | 방식 |
 |---|---|---|---|---|
 | 앱·기기 정보 | `hello` | `state/hello.json` | 앱→웹 | 덮어쓰기 |
 | 스키마 (조절·상태·동작 목록) | `schema` | `state/schema.json` | 앱→웹 | 덮어쓰기 |
@@ -196,6 +196,27 @@ users/{uid}/layouts/{projectId}: 개인 레이아웃 (sharedLayout=false 일 때
 
 ## 8. 보안 (운영 전 필수)
 
-- 개발용: `vrlink/devices/$code` 읽기/쓰기 허용 (코드를 아는 사람만 접근)
-- 운영용(예정): 웹앱이 로그인한 사용자에게만 페어링 토큰 발급 → 헤드셋은 그 토큰으로 접근, 세션 종료 시 폐기
+연결 코드는 **처음 연결할 때 한 번** 쓰는 번호이고, 실시간 통로는 서버가 발급한 **연결 키**(192비트, 추측 불가) 아래에 있다.
+
+| 경로 | 누가 | 내용 |
+|---|---|---|
+| `vrlink/links/{key}/…` | 헤드셋·웹앱 (키가 유효할 때만) | 2절의 모든 데이터. `paired` = 헤드셋이 키를 받아 간 시각 |
+| `vrlink/keys/{key}` · `pending/{code}` · `codes/{code}` · `legacy/{code}` · `rate/…` | 서버만 | 키 장부, 받아 가지 않은 키, 코드 소유 프로젝트, 예전 통로 허용 표시, 요청 횟수 |
+| `vrlink/devices/{code}/…` | 0.4 이하 헤드셋·웹앱 | 예전 통로. 전환 기간에만 허용 (웹앱에 등록된 코드만) |
+
+서버 `POST /api/vr-device` (`funbrainlab-apps/functions/src/vr-device.ts`), 본문 `{ action, … }`:
+
+| action | 부르는 쪽 | 동작 |
+|---|---|---|
+| `register { projectId, code }` | 웹앱 (로그인, 프로젝트 소유자·편집자) | 새 키 발급(이전 키 폐기) → `{ key }`. 웹앱이 프로젝트 문서 `devices[code].key` 에 저장 |
+| `pair { code }` | 헤드셋 (로그인 없음) | 받아 가지 않은 키가 있으면 **한 번만** `{ key }`. 없으면 404 `not_pending`, 너무 잦으면 429 |
+| `revoke { projectId, code }` | 웹앱 | 기기 제거 시 키 폐기 |
+| `ensure { projectId }` | 웹앱 (프로젝트 멤버) | 키가 없는 예전 기기의 예전 통로만 허용 표시 |
+
+흐름: 웹앱에서 기기를 추가(발급 또는 등록)하면 `register` → 헤드셋 앱이 켜져 있거나 다음에 켜질 때 `pair` 로 키를 받아 PlayerPrefs 에 저장 → 이후 `vrlink/links/{key}` 만 사용.
+웹앱은 `links/{key}/paired` 가 생기면 새 통로를, 그 전에는 예전 통로를 본다.
+
+- 키 폐기(웹앱 "다시 연결"·기기 제거) → 규칙이 즉시 거부 → 헤드셋은 401 을 두 번 받으면 키를 버리고 다시 `pair` 를 묻는다.
+- 코드를 아는 제3자가 먼저 `pair` 해 키를 가로채면 진짜 헤드셋은 연결되지 않는다(오프라인으로 보임) → "다시 연결". 가로챈 쪽은 진짜 헤드셋과 같은 통로에 있을 수 없다.
+- 프로젝트 멤버는 키를 읽을 수 있다. 멤버를 뺀 뒤에는 "다시 연결"로 키를 바꾼다.
 - 화면에 환자 식별 정보를 표시하지 마세요. 영상은 서버에 저장되지 않습니다.
